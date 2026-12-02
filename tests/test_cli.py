@@ -55,6 +55,42 @@ class Acceptance(unittest.TestCase):
         r=self.runcli('peek','--max-bytes','128',f)
         self.assertEqual(len(r.stdout),128)
         self.assertIn(b'limit',r.stderr)
+
+    def test_pretty_delimited_tables(self):
+        csv_data = '\ufeffcell,note,n\r\n水稻,"root, ""tip""",2\r\nA,"x\r\ny",12\r\n'.encode()
+        tsv_data = 'cell\tnote\tn\n水稻\t"root, ""tip"""\t2\nA\t"x\ny"\t12\n'.encode()
+        expected = 'cell  note         n\n水稻  root, "tip"  2\nA     x\\ny         12\n'
+        for name, data in [('singlecell.csv', csv_data), ('counts.TSV.GZ', gzip.compress(tsv_data))]:
+            with self.subTest(name=name):
+                path = self.put(name, data)
+                self.assertEqual(self.runcli('peek', '--pretty', path).stdout.decode(), expected)
+        path = self.put('quoted.tsv', b'name\tgroup\tn\nA\t"r\tt"\t1\nB\t\t2\n')
+        self.assertEqual(self.runcli('peek', '--pretty', path).stdout,
+                         b'name  group  n\nA     r\\tt   1\nB            2\n')
+
+    def test_table_preview_limits(self):
+        path = self.put('cells.csv', b'id,n\n1,"root\ntip"\n2,leaf')
+        for flag, limit in [('-n', 2), ('--max-bytes', 8), ('--max-bytes', 13)]:
+            result = self.runcli('peek', '--pretty', flag, limit, path)
+            self.assertEqual(result.stdout, b'id  n\n')
+            self.assertIn(b'limit', result.stderr)
+        self.assertEqual(self.runcli('peek', '--pretty', '-n', 4, path).stdout,
+                         b'id  n\n1   root\\ntip\n2   leaf\n')
+        path = self.put('cells.csv', b'id,n\n1,partial\n')
+        self.assertEqual(self.runcli('peek', '--pretty', '--max-bytes', 9, path).stdout, b'id  n\n')
+        path = self.put('long.csv', b'A' * 140000 + b',1\nx,2\n')
+        self.assertEqual(self.runcli('peek', '--pretty', path).stdout.splitlines()[1],
+                         b'x' + b' ' * 140001 + b'2')
+
+    def test_table_modes_and_errors(self):
+        path = self.put('cells.csv', b'id,n\nA,1\n')
+        self.assertEqual(self.runcli('peek', path).stdout, path.read_bytes())
+        self.assertEqual(self.runcli('peek', '--raw', path).stdout, path.read_bytes())
+        bad = self.put('bad.csv', b'id,n\nA,"unterminated\n')
+        self.assertIn(b'line 2', self.runcli('peek', '--pretty', bad, ok=False).stderr)
+        self.assertIn(b'Metadata only', self.runcli('peek', '--pretty', self.put('nul.csv', b'a,\x00')).stdout)
+        control = self.put('ctrl.tsv', b'id\tvalue\na\t\x1b[2J\n')
+        self.assertIn(b'\\x1b[2J', self.runcli('peek', '--pretty', control).stdout)
     def test_binary_index_metadata(self):
         for suffix in ['.0123','.bwt.2bit.64','.pac','.bai','.csi','.tbi','.h5ad','.rds']:
             r=self.runcli('peek',self.put('synthetic'+suffix,b'\x00\xff\x01'))
@@ -96,7 +132,7 @@ class Acceptance(unittest.TestCase):
         module.reader=counted
         output=io.StringIO();errors=io.StringIO()
         with contextlib.redirect_stdout(output),contextlib.redirect_stderr(errors):
-            module.peek(argparse.Namespace(input=archive,lines=1,max_bytes=1024,no_pager=True))
+            module.peek(argparse.Namespace(input=archive,lines=1,max_bytes=1024,no_pager=True,table_mode='auto'))
         self.assertEqual(output.getvalue(),'8388608\tlarge.fa\n')
         self.assertLess(count[0],65536)
         self.assertIn('limit reached',errors.getvalue())

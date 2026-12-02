@@ -7,6 +7,8 @@
 ```sh
 bio-cli tools                 # 工具总览、用途和示例
 bio-cli doctor                # 只读检查本机工具路径和版本
+peek singlecell.csv           # 在终端按列对齐
+peek -n 10 counts.tsv.gz      # 解压并预览前 10 个物理行，含表头
 peek annotation.gff3.gz
 peek -n 30 reference.fa.gz
 peek reference.fa.fai
@@ -18,6 +20,14 @@ peek -n 10 delivery.rar
 peek --timeout 10 variants.bcf
 peek --no-pager variants.vcf.gz | head -10
 ```
+
+### CSV 与 TSV 表格
+
+`peek singlecell.csv` 和 `peek counts.tsv` 在终端按预览内容的列宽对齐，无需安装 csvtk。带压缩后缀的表格（如 `.csv.gz`、`.tsv.bgz`、`.tsv.zst`）也可直接查看。CSV 使用逗号，TSV 使用制表符，两者均支持双引号包裹的字段和字段内的双引号转义。
+
+输出到管道时保留原分隔符，例如 `peek counts.tsv.gz | cut -f 2`。用 `peek --pretty singlecell.csv | less -S` 可让管道接收对齐后的文本，用 `peek --raw singlecell.csv` 可在终端查看原分隔符和引号。
+
+表头与跨行字段均计入 `-n` 的物理行数。对齐展示只输出完整记录，字段内的换行和制表符分别显示为 `\n` 和 `\t`。若预览上限落在一条记录中间，可调大 `-n` 或 `--max-bytes` 查看该条记录。列宽差异很大时，对齐填充的空格达到预算也会停止展示，预算为 1 MiB 与 `--max-bytes` 中的较大值。
 
 ## peek：格式与预览边界
 

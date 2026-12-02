@@ -2,8 +2,11 @@
 """Portable bounded bioinformatics previews and non-destructive archives."""
 import argparse
 import contextlib
+import csv
 import gzip
 import hashlib
+import io
+import itertools
 import json
 import math
 import os
@@ -16,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unicodedata
 import zipfile
 
 from bio_runtime import ManagedProcess, run_capture
@@ -125,14 +129,73 @@ def iter_tar(archive):
 
 
 
-def safe_text(data):
-    # Escape terminal controls while preserving tabs, newlines and UTF-8.
-    text = data.decode('utf-8', 'replace')
-    # Scan ordinary text in the regex engine; Python runs only for controls found.
+def escape_controls(text):
     return CONTROLS.sub(lambda match: '\\x%02x' % ord(match.group()), text)
 
 
-def preview_stream(r, lines, byte_limit):
+def safe_text(data):
+    return escape_controls(data.decode('utf-8', 'replace'))
+
+
+def table_delimiter(path):
+    if path.suffix.lower() in ('.gz', '.gzip', '.bgz', '.bgzip', '.bgzf', '.bz2', '.xz', '.zst', '.zstd'):
+        path = path.with_suffix('')
+    return {'.csv': ',', '.tsv': '\t'}.get(path.suffix.lower())
+
+
+def display_width(value):
+    if value.isascii():
+        return len(value)
+    return sum(2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+               for char in value if not unicodedata.combining(char))
+
+
+def pretty_table(data, delimiter, truncated, lines, byte_limit):
+    # A byte cut can leave even an unquoted field looking deceptively complete.
+    if len(data) == byte_limit and not data.endswith((b'\n', b'\r')):
+        last_break = max(data.rfind(b'\n'), data.rfind(b'\r'))
+        del data[last_break + 1:]
+    stream = io.StringIO(data.decode('utf-8-sig', 'replace'), newline=None)
+    physical_lines = list(itertools.islice(stream, lines))
+    if stream.read(1):  # CR-only tables can contain several records per binary readline.
+        truncated = True
+    records = csv.reader(physical_lines, delimiter=delimiter, strict=True)
+    rows = []
+    widths = []
+    field_limit = csv.field_size_limit()
+    csv.field_size_limit(max(field_limit, len(data)))
+    try:
+        for record in records:
+            row = []
+            for index, field in enumerate(record):
+                field = escape_controls(field).replace('\n', r'\n').replace('\t', r'\t')
+                row.append(field)
+                if index == len(widths):
+                    widths.append(0)
+                widths[index] = max(widths[index], display_width(field))
+            rows.append(row)
+    except csv.Error as exc:
+        if not (truncated and str(exc) == 'unexpected end of data'):
+            raise Error('Invalid table near line %d: %s' % (records.line_num, exc)) from exc
+    finally:
+        csv.field_size_limit(field_limit)
+
+    rendered = []
+    # A single long field should not multiply into hundreds of MiB of spaces.
+    padding_left = max(LIMIT, byte_limit)
+    for row in rows:
+        cells = []
+        for index, field in enumerate(row[:-1]):
+            padding = widths[index] - display_width(field) + 2
+            padding_left -= padding
+            if padding_left < 0:
+                return ''.join(rendered), True
+            cells.extend((field, ' ' * padding))
+        rendered.append(''.join(cells + row[-1:]) + '\n')
+    return ''.join(rendered), truncated
+
+
+def read_preview(r, lines, byte_limit):
     output = bytearray()
     for _ in range(lines):
         remaining = byte_limit - len(output)
@@ -144,9 +207,13 @@ def preview_stream(r, lines, byte_limit):
     else:
         r.truncated = True
     if len(output) >= byte_limit: r.truncated = True
+    return output
+
+
+def plain_preview(output):
     if b'\x00' in output:
         return 'Metadata only: binary content detected; use a format-specific reader\n'
-    return safe_text(bytes(output))
+    return safe_text(output)
 
 
 def display(text, no_pager):
@@ -165,6 +232,10 @@ def display(text, no_pager):
 def peek(args):
     path = regular(args.input)
     name = path.name.lower()
+    delimiter = table_delimiter(path)
+    if args.table_mode == 'pretty' and not delimiter:
+        raise Error('--pretty requires a .csv or .tsv file (optionally compressed)')
+    pretty = args.table_mode == 'pretty' or (args.table_mode == 'auto' and sys.stdout.isatty())
     if name.endswith(INDEX + SPECIAL):
         print(safe_text(('Metadata only: %s\nSize: %d bytes\nClass: %s' % (path.name, path.stat().st_size, 'binary index' if name.endswith(INDEX) else 'specialized binary format')).encode('utf-8', 'replace')))
         return
@@ -173,7 +244,7 @@ def peek(args):
         raise Error('Invalid or unsupported archive signature: ' + path.name)
     if fmt in ('rar', 'rar5', '7z'):
         with reader(path, [tool('bsdtar'), '-tf', str(path)], timeout=args.timeout) as r:
-            listing = preview_stream(r, args.lines, args.max_bytes)
+            listing = plain_preview(read_preview(r, args.lines, args.max_bytes))
             truncated = r.truncated
         display(listing, args.no_pager)
     elif fmt == 'zip' or name.endswith('.zip'):
@@ -222,8 +293,12 @@ def peek(args):
         elif args.header:
             raise Error('--header is supported for BAM, CRAM and BCF; use -n for text formats')
         with reader(path, command, env, getattr(args, 'timeout', None)) as r:
-            text = preview_stream(r, args.lines, args.max_bytes)
+            data = read_preview(r, args.lines, args.max_bytes)
             truncated = r.truncated
+        if pretty and delimiter and b'\x00' not in data:
+            text, truncated = pretty_table(data, delimiter, truncated, args.lines, args.max_bytes)
+        else:
+            text = plain_preview(data)
         display(text, args.no_pager)
     if truncated:
         print('peek: preview limit reached; this is not a complete integrity check', file=sys.stderr)
@@ -560,6 +635,9 @@ def positive(value):
 
 
 PEEK_EXAMPLES = """常用示例（文件名均为示例，请替换为自己的文件）：
+  peek singlecell.csv                    在终端按列对齐 CSV
+  peek -n 10 counts.tsv.gz               按列预览压缩 TSV 的前 10 个物理行（含表头）
+  peek --pretty singlecell.csv | less -S  向管道输出对齐表格
   peek annotation.gff3.gz                 查看压缩的 GFF3 注释
   peek -n 30 reference.fa.gz              查看 FASTA 的前 30 行
   peek -n 20 reads.fastq.gz               查看 FASTQ 的前 20 行
@@ -608,6 +686,10 @@ def configure_command(parser, command):
         parser.add_argument('--max-bytes', type=positive, default=LIMIT, metavar='BYTES', help='预览字节上限，填写正整数（默认：1048576，即 1 MiB）')
         parser.add_argument('--timeout', type=positive_seconds, metavar='SECONDS', help='可选后端进程总时限；默认不设，不限制普通文件系统读取')
         parser.add_argument('--no-pager', action='store_true', help='直接输出到终端；用于重定向或管道时可显式指定')
+        table_mode = parser.add_mutually_exclusive_group()
+        table_mode.add_argument('--pretty', action='store_const', const='pretty', dest='table_mode', help='按列对齐 CSV/TSV，适用于管道或重定向；终端默认启用')
+        table_mode.add_argument('--raw', action='store_const', const='raw', dest='table_mode', help='按原分隔符预览文本；管道和重定向默认使用此模式')
+        parser.set_defaults(table_mode='auto')
         parser.add_argument('--header', action='store_true', help='仅显示 BAM/CRAM/BCF 头部，仍受行数和字节上限限制')
         parser.add_argument('--reference', metavar='FASTA', help='CRAM 记录预览所需的本地参考；必须已有 FASTA.fai')
         parser.epilog = PEEK_EXAMPLES

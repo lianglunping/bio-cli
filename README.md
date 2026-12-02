@@ -45,7 +45,8 @@ peek --header alignments.bam                       # BAM 头部
 peek --reference reference.fa alignments.cram      # 需要已有 reference.fa.fai
 peek variants.bcf                                 # 转为 VCF 文本预览
 peek -n 10 archive.rar                             # 列出归档成员，不解包
-peek --no-pager table.tsv                          # 直接输出；管道自动关闭分页
+peek singlecell.csv                                # 终端按列对齐，无需 csvtk
+peek -n 10 counts.tsv.gz                            # 预览前 10 个物理行，表头占一行
 
 packz table.tsv                                   # 输出 table.tsv.zst
 packz --format zip results                        # 输出 results.zip

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Align CSV and TSV previews in the terminal, including compressed tables. Use `--pretty` for aligned output in a pipe and `--raw` for the original delimiters.
+
 - Add `unpackz --verify-rar` to require an independent RARLAB integrity test before completing a restore.
 
 - Create and safely restore ZIP, 7z and single-volume RAR archives using optional native tools. Add xz, bzip2, plain tar and compressed tar output formats.

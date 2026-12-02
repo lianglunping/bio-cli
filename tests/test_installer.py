@@ -4,6 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import select
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,17 @@ class InstallerRegression(unittest.TestCase):
             self.assertTrue(help_output.startswith('usage: peek '))
             self.assertIn('peek annotation.gff3.gz',help_output)
             self.assertNotIn('{peek,packz,unpackz}',help_output)
+            table = p / 'singlecell.csv'
+            table.write_bytes(b'cell,n\nA,2\n')
+            command_peek = [str(prefix/'bin/peek'), '--no-pager', str(table)]
+            master, slave = os.openpty()
+            with os.fdopen(master, 'rb', buffering=0) as terminal, os.fdopen(slave, 'wb') as screen:
+                subprocess.run(command_peek, stdout=screen, env=env, check=True, timeout=5)
+                output = bytearray()
+                while select.select([terminal], [], [], 0)[0]:
+                    output.extend(terminal.read(4096))
+                self.assertEqual(output.splitlines(), [b'cell  n', b'A     2'])
+            self.assertEqual(subprocess.check_output(command_peek, env=env), table.read_bytes())
             first_runtime=json.loads((Path(first['release'])/'runtime.json').read_text())
             self.assertEqual(first['tools']['zstd']['path'],first_runtime['zstd'])
             env['PATH']=str(prefix/'share/bio-cli/current/bin')+os.pathsep+str(prefix/'bin')+os.pathsep+env['PATH']
