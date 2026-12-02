@@ -46,6 +46,7 @@ peek --reference reference.fa alignments.cram      # 需要已有 reference.fa.f
 peek variants.bcf                                 # 转为 VCF 文本预览
 peek -n 10 archive.rar                             # 列出归档成员，不解包
 peek singlecell.csv                                # 终端按列对齐，无需 csvtk
+peek -r 1,5-8 -c 3,1 singlecell.csv                # 表头和第 5–8 行，按第 3、1 列输出
 peek -n 10 counts.tsv.gz                            # 预览前 10 个物理行，表头占一行
 
 packz table.tsv                                   # 输出 table.tsv.zst
@@ -59,7 +60,7 @@ unpackz table.tsv.zst -o restored.tsv
 unpackz project_directory.tar.zst -C restored      # 内容在 restored/project_directory/ 下
 ```
 
-`peek -n` 的单位是文本行，归档时是成员数。FASTA 跨行序列和 VCF 头部都会影响行数；`--max-bytes` 限制预览文本读取量，归档时限制成员列表输出量，不限制所有归档输入 I/O。终端分页器按 `q` 退出。更多参数、恢复限额及失败状态见[使用说明](docs/usage.md)。
+`peek -n` 默认按文本行计数，选行列时按输出记录计数，归档按成员数计数。正常达到上限时默认静默，可用 `-v` 显示提示。FASTA 跨行序列和 VCF 头部都会影响行数；普通文本预览用 `--max-bytes` 限制读取量；选行时可顺序扫描到更远的记录，归档预览按成员列表输出量限额。终端分页器按 `q` 退出。更多参数、恢复限额及失败状态见[使用说明](docs/usage.md)。
 
 ## 支持范围
 

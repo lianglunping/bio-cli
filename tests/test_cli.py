@@ -2,6 +2,7 @@
 import bz2
 import argparse
 import contextlib
+import csv
 import gzip
 import importlib.util
 import hashlib
@@ -54,7 +55,7 @@ class Acceptance(unittest.TestCase):
         r=self.runcli('peek','-n','1',f);self.assertEqual(r.stdout,b'>synthetic\n')
         r=self.runcli('peek','--max-bytes','128',f)
         self.assertEqual(len(r.stdout),128)
-        self.assertIn(b'limit',r.stderr)
+        self.assertEqual(r.stderr, b'')
 
     def test_pretty_delimited_tables(self):
         csv_data = '\ufeffcell,note,n\r\n水稻,"root, ""tip""",2\r\nA,"x\r\ny",12\r\n'.encode()
@@ -73,7 +74,7 @@ class Acceptance(unittest.TestCase):
         for flag, limit in [('-n', 2), ('--max-bytes', 8), ('--max-bytes', 13)]:
             result = self.runcli('peek', '--pretty', flag, limit, path)
             self.assertEqual(result.stdout, b'id  n\n')
-            self.assertIn(b'limit', result.stderr)
+            self.assertEqual(result.stderr, b'')
         self.assertEqual(self.runcli('peek', '--pretty', '-n', 4, path).stdout,
                          b'id  n\n1   root\\ntip\n2   leaf\n')
         path = self.put('cells.csv', b'id,n\n1,partial\n')
@@ -132,7 +133,8 @@ class Acceptance(unittest.TestCase):
         module.reader=counted
         output=io.StringIO();errors=io.StringIO()
         with contextlib.redirect_stdout(output),contextlib.redirect_stderr(errors):
-            module.peek(argparse.Namespace(input=archive,lines=1,max_bytes=1024,no_pager=True,table_mode='auto'))
+            module.peek(argparse.Namespace(input=archive,lines=1,max_bytes=1024,no_pager=True,table_mode='auto',
+                                           rows=None, cols=None, verbose=True))
         self.assertEqual(output.getvalue(),'8388608\tlarge.fa\n')
         self.assertLess(count[0],65536)
         self.assertIn('limit reached',errors.getvalue())
@@ -142,7 +144,44 @@ class Acceptance(unittest.TestCase):
         self.runcli('peek',bad,ok=False)
     def test_early_stop_not_error(self):
         f=self.put('large.gz',gzip.compress(b'x\n'*200000))
-        self.assertEqual(self.runcli('peek','-n','10',f).stdout,b'x\n'*10)
+        result = self.runcli('peek','-n','10',f)
+        self.assertEqual(result.stdout,b'x\n'*10)
+        self.assertEqual(result.stderr,b'')
+        self.assertIn(b'preview limit reached', self.runcli('peek','-v','-n','10',f).stderr)
+
+    def test_select_csv_rows_and_columns(self):
+        path = self.put('cells.csv.gz', gzip.compress(
+            b'id,n,note\r\nA,2,"root, tip"\r\nB,3,"two\r\nlines"\r\nC,4,leaf\r\n'))
+        flags = ['--rows', '3,1', '--cols', '3,1-2']
+        result = self.runcli('peek', *flags, path)
+        self.assertEqual(list(csv.reader(io.StringIO(result.stdout.decode()))),
+                         [['note','id','n'], ['two\nlines','B','3']])
+        self.assertEqual(result.stderr, b'')
+        result = self.runcli('peek', '--pretty', *flags, path)
+        self.assertEqual(result.stdout, b'note        id  n\ntwo\\nlines  B   3\n')
+        path = self.put('cells.tsv', b'cell\tn\nA\t1\n')
+        self.assertEqual(self.runcli('peek', '-c', '2,1', path).stdout, b'n\tcell\n1\tA\n')
+
+    def test_select_distant_text_rows_and_columns(self):
+        path = self.put('peaks.bed.gz', gzip.compress(b'Chr01\t12\t16\n' * 400 + b'Chr02\t22\t26\n'))
+        result = self.runcli('peek', '-r', '401', '-c', '3,1', '--max-bytes', 16, path)
+        self.assertEqual(result.stdout, b'26\tChr02\n')
+        self.assertEqual(result.stderr, b'')
+        path = self.put('matrix.mtx', b'%MatrixMarket\n1  7  1\n2   8 1\n')
+        self.assertEqual(self.runcli('peek','-r','2-3','-c','2-3',path).stdout,b'7\t1\n8\t1\n')
+        self.assertEqual(self.runcli('peek','-n','1','-r','2-3',path).stdout,b'1  7  1\n')
+        self.assertEqual(self.runcli('peek','-r','50',path).stdout,b'')
+
+    def test_selection_errors(self):
+        path = self.put('cells.csv', b'id,n\nA,1\nB\n')
+        self.assertIn(b'Row 3: 1 column(s) available', self.runcli('peek','-c','2',path,ok=False).stderr)
+        for value in ['0', '-3', '3-1', '1,,3', '1,1-2']:
+            self.runcli('peek', '--rows', value, path, ok=False)
+        self.runcli('peek','--cols','1-1000000000000',path,ok=False)
+        self.runcli('peek','--cols','1',self.put('file.tar',b''),ok=False)
+        bad = self.put('malformed.csv', b'a,b\n1,"xx\n')
+        self.assertIn(b'Invalid table', self.runcli('peek','-c','1',bad,ok=False).stderr)
+        self.assertIn(b'--max-bytes', self.runcli('peek','-r','2','--max-bytes','2',bad,ok=False).stderr)
     def test_zip_and_tar_listing(self):
         z=self.p/'synthetic.zip'
         with zipfile.ZipFile(z,'w') as a:a.writestr('synthetic/a.txt',self.text)
@@ -201,7 +240,7 @@ class Acceptance(unittest.TestCase):
         rar = fixtures / 'test_read_format_rar.rar'
         listing = self.runcli('peek', '-n', '1', rar)
         self.assertEqual(listing.stdout, b'test.txt\n')
-        self.assertIn(b'limit', listing.stderr)
+        self.assertEqual(listing.stderr, b'')
         result = self.runcli('unpackz', rar, '-C', self.p / 'old')
         self.assertIn(b'--verify-rar', result.stderr)
         self.assertEqual((self.p / 'old/testdir/test.txt').read_bytes(), b'test text document\r\n')

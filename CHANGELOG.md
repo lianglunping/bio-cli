@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep normal preview limits quiet by default (`peek -v` shows the notice). Select rows and columns with `--rows` and `--cols`, including ranges and quoted CSV/TSV records.
+
 - Align CSV and TSV previews in the terminal, including compressed tables. Use `--pretty` for aligned output in a pipe and `--raw` for the original delimiters.
 
 - Add `unpackz --verify-rar` to require an independent RARLAB integrity test before completing a restore.

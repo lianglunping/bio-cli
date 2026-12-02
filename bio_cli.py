@@ -150,6 +150,16 @@ def display_width(value):
                for char in value if not unicodedata.combining(char))
 
 
+@contextlib.contextmanager
+def table_records(source, delimiter, byte_limit):
+    old_limit = csv.field_size_limit()
+    csv.field_size_limit(min(sys.maxsize, max(old_limit, byte_limit)))
+    try:
+        yield csv.reader(source, delimiter=delimiter, strict=True)
+    finally:
+        csv.field_size_limit(old_limit)
+
+
 def pretty_table(data, delimiter, truncated, lines, byte_limit):
     # A byte cut can leave even an unquoted field looking deceptively complete.
     if len(data) == byte_limit and not data.endswith((b'\n', b'\r')):
@@ -159,27 +169,25 @@ def pretty_table(data, delimiter, truncated, lines, byte_limit):
     physical_lines = list(itertools.islice(stream, lines))
     if stream.read(1):  # CR-only tables can contain several records per binary readline.
         truncated = True
-    records = csv.reader(physical_lines, delimiter=delimiter, strict=True)
     rows = []
-    widths = []
-    field_limit = csv.field_size_limit()
-    csv.field_size_limit(max(field_limit, len(data)))
-    try:
-        for record in records:
-            row = []
-            for index, field in enumerate(record):
-                field = escape_controls(field).replace('\n', r'\n').replace('\t', r'\t')
-                row.append(field)
-                if index == len(widths):
-                    widths.append(0)
-                widths[index] = max(widths[index], display_width(field))
-            rows.append(row)
-    except csv.Error as exc:
-        if not (truncated and str(exc) == 'unexpected end of data'):
-            raise Error('Invalid table near line %d: %s' % (records.line_num, exc)) from exc
-    finally:
-        csv.field_size_limit(field_limit)
+    with table_records(physical_lines, delimiter, len(data)) as records:
+        try:
+            rows.extend(records)
+        except csv.Error as exc:
+            if not (truncated and str(exc) == 'unexpected end of data'):
+                raise Error('Invalid table near line %d: %s' % (records.line_num, exc)) from exc
+    return align_rows(rows, truncated, byte_limit)
 
+
+def align_rows(rows, truncated, byte_limit):
+    widths = []
+    for row in rows:
+        for index, field in enumerate(row):
+            field = escape_controls(field.replace('\r\n', '\n')).replace('\n', r'\n').replace('\t', r'\t')
+            row[index] = field
+            if index == len(widths):
+                widths.append(0)
+            widths[index] = max(widths[index], display_width(field))
     rendered = []
     # A single long field should not multiply into hundreds of MiB of spaces.
     padding_left = max(LIMIT, byte_limit)
@@ -216,6 +224,101 @@ def plain_preview(output):
     return safe_text(output)
 
 
+def index_ranges(value):
+    ranges = []
+    for part in value.split(','):
+        if not re.fullmatch(r'[0-9]+(?:-[0-9]+)?', part):
+            raise argparse.ArgumentTypeError('use positive indices or closed ranges, e.g. 1,3-5')
+        first, _, last = part.partition('-')
+        start, end = int(first), int(last or first)
+        if not 1 <= start <= end:
+            raise argparse.ArgumentTypeError('indices start at 1 and ranges must ascend')
+        ranges.append((start, end))
+    ordered = sorted(ranges)
+    if any(right[0] <= left[1] for left, right in zip(ordered, ordered[1:])):
+        raise argparse.ArgumentTypeError('selection ranges must not overlap')
+    return ranges
+
+
+def selected_records(r, args, delimiter):
+    row_ranges = iter(sorted(args.rows or []))
+    wanted = next(row_ranges, None)
+    byte_limit = args.max_bytes
+    row_bytes = 0
+    kept_bytes = 0
+
+    # csv.reader can consume multiple physical lines for one record. Enforce
+    # the record budget before it can accumulate an unbounded quoted field.
+    def physical_lines(source):
+        nonlocal row_bytes
+        while True:
+            line = source.readline(min(sys.maxsize, byte_limit - row_bytes + 1))
+            if not line:
+                return
+            row_bytes += len(line.encode('utf-8'))
+            if row_bytes > byte_limit:
+                raise Error('Record exceeds --max-bytes; increase the limit to select from this file')
+            if '\0' in line:
+                raise Error('Row/column selection requires text input')
+            yield line
+
+    with io.TextIOWrapper(r.stream, encoding='utf-8-sig', errors='replace', newline='') as source:
+        lines = physical_lines(source)
+        parser = table_records(lines, delimiter, byte_limit) if delimiter else contextlib.nullcontext(lines)
+        with parser as records:
+            count = 0
+            try:
+                for number, record in enumerate(records, 1):
+                    size, row_bytes = row_bytes, 0
+                    if wanted and number < wanted[0]:
+                        continue
+                    if kept_bytes + size > byte_limit:
+                        r.truncated = True
+                        break
+                    kept_bytes += size
+                    yield number, record
+                    count += 1
+                    if wanted and number == wanted[1]:
+                        wanted = next(row_ranges, None)
+                    if count >= args.lines or (args.rows and wanted is None) or kept_bytes >= byte_limit:
+                        r.truncated = True
+                        break
+            except csv.Error as exc:
+                raise Error('Invalid table near line %d: %s' % (records.line_num, exc)) from exc
+
+
+def project_columns(record, ranges, number):
+    fields = []
+    for start, end in ranges:
+        if end > len(record):
+            raise Error('Row %d: %d column(s) available, requested column %d' % (number, len(record), end))
+        fields.extend(record[start - 1:end])
+    return fields
+
+
+def select_preview(r, args, delimiter, pretty):
+    rows = []
+    output = io.StringIO(newline='')
+    writer = csv.writer(output, delimiter=delimiter, lineterminator='\n') if delimiter else None
+    for number, record in selected_records(r, args, delimiter):
+        if not delimiter and args.cols:
+            line = record.rstrip('\r\n')
+            record = line.split('\t') if '\t' in line else line.split()
+        if args.cols:
+            record = project_columns(record, args.cols, number)
+        if delimiter and pretty:
+            rows.append(record)
+        elif delimiter:
+            writer.writerow([escape_controls(field.replace('\r\n', '\n')) for field in record])
+        elif args.cols:
+            output.write(escape_controls('\t'.join(record)) + '\n')
+        else:
+            output.write(escape_controls(record.replace('\r\n', '\n').replace('\r', '\n')))
+    if delimiter and pretty:
+        return align_rows(rows, r.truncated, args.max_bytes)
+    return output.getvalue(), r.truncated
+
+
 def display(text, no_pager):
     if sys.stdout.isatty() and not no_pager and shutil.which('less'):
         env = os.environ.copy()
@@ -236,10 +339,13 @@ def peek(args):
     if args.table_mode == 'pretty' and not delimiter:
         raise Error('--pretty requires a .csv or .tsv file (optionally compressed)')
     pretty = args.table_mode == 'pretty' or (args.table_mode == 'auto' and sys.stdout.isatty())
+    selecting = args.rows or args.cols
+    fmt = container_format(path)
+    if selecting and (fmt or name.endswith(INDEX + SPECIAL + ARCHIVES + ('.zip', '.rar', '.7z'))):
+        raise Error('--rows and --cols require text or a BAM/CRAM/BCF text preview')
     if name.endswith(INDEX + SPECIAL):
         print(safe_text(('Metadata only: %s\nSize: %d bytes\nClass: %s' % (path.name, path.stat().st_size, 'binary index' if name.endswith(INDEX) else 'specialized binary format')).encode('utf-8', 'replace')))
         return
-    fmt = container_format(path)
     if fmt is None and name.endswith(('.rar', '.7z')):
         raise Error('Invalid or unsupported archive signature: ' + path.name)
     if fmt in ('rar', 'rar5', '7z'):
@@ -293,14 +399,17 @@ def peek(args):
         elif args.header:
             raise Error('--header is supported for BAM, CRAM and BCF; use -n for text formats')
         with reader(path, command, env, getattr(args, 'timeout', None)) as r:
-            data = read_preview(r, args.lines, args.max_bytes)
-            truncated = r.truncated
-        if pretty and delimiter and b'\x00' not in data:
-            text, truncated = pretty_table(data, delimiter, truncated, args.lines, args.max_bytes)
-        else:
-            text = plain_preview(data)
+            if selecting:
+                text, truncated = select_preview(r, args, delimiter, pretty)
+            else:
+                data = read_preview(r, args.lines, args.max_bytes)
+                truncated = r.truncated
+                if pretty and delimiter and b'\x00' not in data:
+                    text, truncated = pretty_table(data, delimiter, truncated, args.lines, args.max_bytes)
+                else:
+                    text = plain_preview(data)
         display(text, args.no_pager)
-    if truncated:
+    if truncated and args.verbose:
         print('peek: preview limit reached; this is not a complete integrity check', file=sys.stderr)
 
 
@@ -635,6 +744,8 @@ def positive(value):
 
 
 PEEK_EXAMPLES = """常用示例（文件名均为示例，请替换为自己的文件）：
+  peek --rows 1,5-8 --cols 3,1 cells.csv   输出第 1、5–8 行，按第 3、1 列排列
+  peek --rows 4-10 --cols 1-2 matrix.mtx.gz
   peek singlecell.csv                    在终端按列对齐 CSV
   peek -n 10 counts.tsv.gz               按列预览压缩 TSV 的前 10 个物理行（含表头）
   peek --pretty singlecell.csv | less -S  向管道输出对齐表格
@@ -665,7 +776,8 @@ PEEK_EXAMPLES = """常用示例（文件名均为示例，请替换为自己的�
   BAI/CSI/TBI/GZI、BWA/BWA-MEM2 二进制索引仅显示元数据；
   BigWig/BigBed、HDF5/H5AD、RDS/RData 仅标识类别，不展开对象。
   默认上限为 200 行或 1 MiB，先达到者为准；长行可能被截断。
-  -n 是物理行数，不是序列、read 或变异数；FASTQ 20 行仅在标准四行格式
+  普通文本预览的 -n 是物理行数；使用 -r/-c 时，-n 限制输出记录数。
+  FASTQ 20 行仅在标准四行格式
   且未触及字节上限时对应 5 条记录。BAM/VCF 的头部也占用行数。
   归档中 -n 是成员数，--max-bytes 限制列表输出；寻找后续成员仍需扫描。
   预览不会修改源文件或自动建索引，也不能代替全文件完整性检查。
@@ -682,10 +794,13 @@ def configure_command(parser, command):
     }[command]
     parser.add_argument('--version', action='version', version='bio-cli ' + VERSION)
     if command == 'peek':
-        parser.add_argument('-n', '--lines', type=positive, default=200, metavar='N', help='最多预览 N 行；归档为 N 个成员（默认：200）')
+        parser.add_argument('-n', '--lines', type=positive, default=200, metavar='N', help='最多预览 N 行；选行列时为 N 条记录，归档为 N 个成员（默认：200）')
         parser.add_argument('--max-bytes', type=positive, default=LIMIT, metavar='BYTES', help='预览字节上限，填写正整数（默认：1048576，即 1 MiB）')
         parser.add_argument('--timeout', type=positive_seconds, metavar='SECONDS', help='可选后端进程总时限；默认不设，不限制普通文件系统读取')
         parser.add_argument('--no-pager', action='store_true', help='直接输出到终端；用于重定向或管道时可显式指定')
+        parser.add_argument('-r', '--rows', type=index_ranges, metavar='LIST', help='选择行号，如 1,5-8；从 1 开始，表头计入，CSV/TSV 按完整记录编号')
+        parser.add_argument('-c', '--cols', type=index_ranges, metavar='LIST', help='选择列号，如 3,1-2；按指定顺序输出，从 1 开始')
+        parser.add_argument('-v', '--verbose', action='store_true', help='在标准错误流显示达到预览上限的提示')
         table_mode = parser.add_mutually_exclusive_group()
         table_mode.add_argument('--pretty', action='store_const', const='pretty', dest='table_mode', help='按列对齐 CSV/TSV，适用于管道或重定向；终端默认启用')
         table_mode.add_argument('--raw', action='store_const', const='raw', dest='table_mode', help='按原分隔符预览文本；管道和重定向默认使用此模式')
